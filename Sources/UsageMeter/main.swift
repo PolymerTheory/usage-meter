@@ -7,6 +7,7 @@ import UsageMeterCore
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
+    private weak var configuredButton: NSStatusBarButton?
     private let popover = NSPopover()
     private let model = UsageViewModel()
     // Created in applicationDidFinishLaunching, after the one-time preference
@@ -21,7 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// the displayed usage at a stale snapshot until the user interacts again.
     /// We allow idle system sleep so the Mac can still sleep normally.
     private var activityToken: NSObjectProtocol?
-    /// Signature of the last icon we drew, so the 1-second activity timer does
+    /// Signature of the last icon we drew, so the 2-second activity timer does
     /// not re-render the menu-bar image when nothing visible has changed.
     private var lastRenderSignature: String?
     /// Captures a stack sample if the main thread ever hangs (the intermittent
@@ -130,14 +131,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return
         }
 
-        button.target = self
-        button.action = #selector(togglePopover)
-        button.imagePosition = .imageOnly
-        button.title = ""
-        button.toolTip = "UsageMeter: Codex and Claude quota"
+        if button !== configuredButton {
+            configuredButton = button
+            button.target = self
+            button.action = #selector(togglePopover)
+            button.imagePosition = .imageOnly
+            button.title = ""
+            // A native status-item tooltip can outlive its hover on macOS 27.2.1.
+            // Keep the description for VoiceOver without rearming a help tag on each tick.
+            button.setAccessibilityLabel("UsageMeter: Codex and Claude quota")
+            lastRenderSignature = nil
+        }
 
         // Only re-render the icon (and log) when the visible state changes.
-        // The 1-second activity timer calls this constantly; rebuilding the
+        // The 2-second activity timer calls this constantly; rebuilding the
         // NSImage and writing a log line every tick wastes CPU and floods the
         // diagnostics log.
         let colors = model.colors
