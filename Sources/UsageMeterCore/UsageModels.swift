@@ -91,9 +91,13 @@ public struct ProviderUsage: Equatable, Sendable {
 public struct UsageSnapshot: Equatable, Sendable {
     public let providers: [ProviderUsage]
     public let generatedAt: Date
+    /// Providers this machine is signed out of. Kept apart from the readings,
+    /// which may be another device's or the last known ones.
+    public let signInNeeded: Set<UsageProvider>
 
-    public init(providers: [ProviderUsage], generatedAt: Date) {
+    public init(providers: [ProviderUsage], generatedAt: Date, signInNeeded: Set<UsageProvider> = []) {
         self.providers = providers
+        self.signInNeeded = signInNeeded
         self.generatedAt = generatedAt
     }
 

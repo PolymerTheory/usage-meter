@@ -138,8 +138,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             button.imagePosition = .imageOnly
             button.title = ""
             // A native status-item tooltip can outlive its hover on macOS 27.2.1.
-            // Keep the description for VoiceOver without rearming a help tag on each tick.
-            button.setAccessibilityLabel("UsageMeter: Codex and Claude quota")
+            // Only an accessibility label is set (below, when the icon changes), for
+            // VoiceOver, without rearming a help tag on each tick.
             lastRenderSignature = nil
         }
 
@@ -154,6 +154,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         let icon = MeterIconRenderer.image(snapshot: snapshot, colors: colors)
         button.image = icon
+        button.setAccessibilityLabel(
+            snapshot.signInNeeded.isEmpty
+                ? "UsageMeter: Codex and Claude quota"
+                : "UsageMeter: Claude sign-in needed"
+        )
         // Size the menu-bar item to the icon so it shrinks when only one
         // provider is shown (2 bars) rather than reserving room for four.
         statusItem.length = icon.size.width + 6
@@ -181,7 +186,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // Include colors so the icon re-renders when the scheme changes even if
         // the usage numbers didn't.
         let colorPart = "\(colors.lowHex)\(colors.midHex)\(colors.highHex)\(colors.midThreshold)\(colors.highThreshold)"
-        return providerPart + "#" + colorPart
+        let signInPart = snapshot.signInNeeded.isEmpty ? "" : "#signin"
+        return providerPart + "#" + colorPart + signInPart
     }
 
     @objc private func togglePopover() {
@@ -500,6 +506,13 @@ enum UsageMeterMain {
             exit(ok ? 0 : 1)
         }
 
+        // Hidden: draw the icon and popover, normal and signed out, to PNGs for
+        // a visual check without touching the real login or the running app.
+        if arguments.first == "--render-preview", arguments.count == 2 {
+            MainActor.assumeIsolated { PreviewRenderer.render(to: URL(fileURLWithPath: arguments[1])) }
+            return true
+        }
+
         if arguments == ["--diagnose"] {
             printDiagnostics()
             return true
@@ -562,6 +575,9 @@ enum UsageMeterMain {
             print("claude live fetch: ok (\(usage.longWindow.label) \(pct))")
         }
 
+        print("claude sign-in needed: \(rawClaude.signInNeeded)")
+        print("claude command: \(ClaudeCLI.locate(home: home)?.path ?? "not found")")
+
         let snapshot = monitor.snapshot(now: now)
         for provider in snapshot.providers {
             let availability = provider.isUnavailable ? "unavailable" : "available"
@@ -612,6 +628,10 @@ final class UsageViewModel: ObservableObject {
     @Published private(set) var claudeEnabled = true
     /// Bar colors and thresholds, editable in Settings.
     @Published private(set) var colors: MeterColors = .default
+    /// Progress of the "Sign in to Claude" button.
+    enum SignInState: Equatable { case idle, waiting, failed(String) }
+    @Published private(set) var signInState: SignInState = .idle
+    private var signInSession: ClaudeSignInSession?
     var onSnapshot: ((UsageSnapshot) -> Void)?
     private let monitor = UsageMonitor()
     private let configLoader = UsageConfigLoader()
@@ -690,7 +710,8 @@ final class UsageViewModel: ObservableObject {
     private func filtered(_ snapshot: UsageSnapshot) -> UsageSnapshot {
         UsageSnapshot(
             providers: snapshot.providers.filter { isEnabled($0.provider) },
-            generatedAt: snapshot.generatedAt
+            generatedAt: snapshot.generatedAt,
+            signInNeeded: snapshot.signInNeeded.filter { isEnabled($0) }
         )
     }
 
@@ -727,6 +748,72 @@ final class UsageViewModel: ObservableObject {
             self.syncTesting = false
             self.syncTestResult = (result.isSuccess ? "✓ " : "✕ ") + result.message
         }
+    }
+
+    /// Runs Claude Code's own login: it opens the browser, waits for the
+    /// approval, and stores the result itself.
+    func signInToClaude() {
+        guard signInState != .waiting else { return }
+        signInState = .waiting
+        Task {
+            guard let cli = await Task.detached(priority: .userInitiated, operation: { ClaudeCLI.locate() }).value else {
+                signInState = .failed("Couldn't find the `claude` command. Is Claude Code installed?")
+                return
+            }
+            // Cancelled while still looking for it.
+            guard signInState == .waiting else { return }
+            let session = ClaudeSignInSession()
+            do {
+                try session.start(executable: cli) { outcome in
+                    Task { @MainActor in self.signInEnded(outcome) }
+                }
+                signInSession = session
+            } catch {
+                signInState = .failed("Couldn't start the login.")
+            }
+        }
+    }
+
+    func cancelSignIn() {
+        if let signInSession { signInSession.cancel() } else { signInState = .idle }
+    }
+
+    private func signInEnded(_ outcome: ClaudeSignInSession.Outcome) {
+        signInSession = nil
+        switch outcome {
+        case .signedIn:
+            signInState = .idle
+            refreshQuota(force: true)
+        case .cancelled: signInState = .idle
+        case .timedOut: signInState = .failed("The login wasn't approved in time.")
+        case .failed: signInState = .failed("The login didn't complete.")
+        }
+    }
+
+    /// Fallback when the one-click login fails: the same command in Terminal.
+    func signInInTerminal() {
+        Task {
+            let cli = await Task.detached(priority: .userInitiated) { ClaudeCLI.locate()?.path }.value ?? "claude"
+            let script = FileManager.default.temporaryDirectory.appendingPathComponent("claude-login.command")
+            let quoted = "'" + cli.replacingOccurrences(of: "'", with: "'\\''") + "'"
+            do {
+                try "#!/bin/zsh -l\n\(quoted) auth login\n".write(to: script, atomically: true, encoding: .utf8)
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+                NSWorkspace.shared.open(script)
+                signInState = .idle
+            } catch {
+                signInState = .failed("Couldn't open Terminal. Run `claude auth login` there yourself.")
+            }
+        }
+    }
+
+    /// Fills the model for `--render-preview`.
+    func loadPreview(_ snapshot: UsageSnapshot, signIn: SignInState) {
+        codexEnabled = true
+        claudeEnabled = true
+        claudeHooksInstalled = true
+        signInState = signIn
+        self.snapshot = snapshot
     }
 
     func installClaudeHooks() {
@@ -780,7 +867,8 @@ final class UsageViewModel: ObservableObject {
     /// A short, human explanation when a forced refresh didn't yield live data
     /// for some provider — nil when everything came back fresh.
     private static func refreshProblem(in snapshot: UsageSnapshot) -> String? {
-        for provider in snapshot.providers {
+        // A provider that needs signing in has its own banner saying so.
+        for provider in snapshot.providers where !snapshot.signInNeeded.contains(provider.provider) {
             let name = provider.provider.rawValue
             if provider.isUnavailable {
                 return "\(name): \(provider.detail)"
@@ -810,7 +898,8 @@ final class UsageViewModel: ObservableObject {
                     isActive: states[provider.provider] ?? provider.isActive
                 )
             }
-            self.fullSnapshot = UsageSnapshot(providers: updatedProviders, generatedAt: self.fullSnapshot.generatedAt)
+            self.fullSnapshot = UsageSnapshot(providers: updatedProviders, generatedAt: self.fullSnapshot.generatedAt,
+                                               signInNeeded: self.fullSnapshot.signInNeeded)
             self.applyDisplayFilter()
         }
     }
@@ -848,7 +937,8 @@ struct UsagePopoverView: View {
     }
 
     private func usageView(now: Date) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
+        // Tighter with the banner showing, so everything fits the fixed height.
+        VStack(alignment: .leading, spacing: model.snapshot.signInNeeded.isEmpty ? 14 : 8) {
             HStack(spacing: 6) {
                 Text("AI Usage")
                     .font(.headline)
@@ -883,6 +973,10 @@ struct UsagePopoverView: View {
                 .help("Refresh now (queries the provider APIs directly)")
             }
 
+            if model.snapshot.signInNeeded.contains(.claude) {
+                SignInBanner(model: model)
+            }
+
             if let status = model.refreshStatus {
                 Text(status)
                     .font(.caption2)
@@ -914,12 +1008,59 @@ struct UsagePopoverView: View {
                 }
             }
 
-            Text("Codex uses logged rate-limit snapshots when available. Claude uses Anthropic OAuth usage data when available.")
+            // The banner needs the room, and matters more than this footnote.
+            if model.snapshot.signInNeeded.isEmpty {
+                Text("Codex uses logged rate-limit snapshots when available. Claude uses Anthropic OAuth usage data when available.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+/// Shown while Claude Code is signed out on this Mac.
+struct SignInBanner: View {
+    @ObservedObject var model: UsageViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Claude is signed out", systemImage: "exclamationmark.circle.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.orange)
+            Text(message)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 10) {
+                switch model.signInState {
+                case .idle:
+                    Button("Sign in to Claude…", action: model.signInToClaude)
+                        .buttonStyle(.borderedProminent)
+                case .waiting:
+                    ProgressView().controlSize(.small)
+                    Button("Cancel", action: model.cancelSignIn)
+                case .failed:
+                    Button("Try again", action: model.signInToClaude)
+                        .buttonStyle(.borderedProminent)
+                    Button("Use Terminal instead", action: model.signInInTerminal)
+                }
+            }
+            .controlSize(.small)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(Color.orange.opacity(0.12))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
 
-            Spacer(minLength: 0)
+    private var message: String {
+        switch model.signInState {
+        case .idle: return "Claude usage can't update from this Mac until you sign in again."
+        case .waiting: return "Approve the login in your browser, then this clears by itself."
+        case let .failed(reason): return reason
         }
     }
 }
@@ -1481,8 +1622,10 @@ enum MeterIconRenderer {
         let order: [UsageProvider] = [.codex, .claude]
         let providers = order.compactMap { p in snapshot.providers.first { $0.provider == p } }
         let barCount = max(providers.count * 2, 1)
+        let needsSignIn = !snapshot.signInNeeded.isEmpty
 
-        let size = NSSize(width: width(forBars: barCount), height: 18)
+        let barsWidth = width(forBars: barCount)
+        let size = NSSize(width: barsWidth + (needsSignIn ? badgeSize + 1 : 0), height: 18)
 
         // Block-based drawing (vs the older lockFocus() baked bitmap): the menu
         // bar re-invokes this at the right scale as it composites. macOS 26
@@ -1491,6 +1634,9 @@ enum MeterIconRenderer {
         let image = NSImage(size: size, flipped: false) { _ in
             let baseline: CGFloat = 2.0
             let maxHeight: CGFloat = 14.0
+
+            // Beside the bars rather than over them, so usage stays readable.
+            if needsSignIn { drawSignInBadge(x: barsWidth) }
 
             func barX(_ index: Int) -> CGFloat { leftPad + CGFloat(index) * (barWidth + gap) }
 
@@ -1542,6 +1688,19 @@ enum MeterIconRenderer {
         return image
     }
 
+    private static let badgeSize: CGFloat = 11
+
+    /// Orange disc with a white "!": signed out, open the popover to fix it.
+    private static func drawSignInBadge(x: CGFloat) {
+        let disc = NSRect(x: x, y: (18 - badgeSize) / 2, width: badgeSize, height: badgeSize)
+        NSColor(hex: "#E8590C").setFill()
+        NSBezierPath(ovalIn: disc).fill()
+        NSColor.white.setFill()
+        NSBezierPath(roundedRect: NSRect(x: disc.midX - 0.8, y: disc.minY + 4.4, width: 1.6, height: 4.4),
+                     xRadius: 0.8, yRadius: 0.8).fill()
+        NSBezierPath(ovalIn: NSRect(x: disc.midX - 0.9, y: disc.minY + 1.9, width: 1.8, height: 1.8)).fill()
+    }
+
     private static func value(_ window: UsageWindow?) -> Double? {
         guard let window, window.unitName != "unavailable" else {
             return nil
@@ -1554,5 +1713,68 @@ enum MeterIconRenderer {
             return NSColor.systemGray  // unknown/unavailable stays a neutral stub
         }
         return NSColor(hex: colors.hex(forFraction: value))
+    }
+}
+
+/// Backs `--render-preview`; uses made-up numbers.
+@MainActor
+enum PreviewRenderer {
+    static func render(to folder: URL) {
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let cases: [(String, Set<UsageProvider>, UsageViewModel.SignInState)] = [
+            ("normal", [], .idle),
+            ("signed-out", [.claude], .idle),
+            ("waiting", [.claude], .waiting),
+            ("failed", [.claude], .failed("The login didn't complete."))
+        ]
+        for (name, signInNeeded, state) in cases {
+            let snapshot = sample(signInNeeded: signInNeeded)
+            let icon = MeterIconRenderer.image(snapshot: snapshot)
+            write(Image(nsImage: icon).padding(4).background(Color(white: 0.85)), scale: 8,
+                  to: folder.appendingPathComponent("icon-\(name).png"))
+
+            let model = UsageViewModel()
+            model.loadPreview(snapshot, signIn: state)
+            // A real (offscreen) view: ImageRenderer can't draw AppKit-backed buttons.
+            let view = NSHostingView(rootView: UsagePopoverView(
+                model: model, checkForUpdates: {}, autoUpdate: .constant(false)
+            ).background(Color(nsColor: .windowBackgroundColor)))
+            view.frame = NSRect(x: 0, y: 0, width: 380, height: 430)
+            view.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+            if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+                view.cacheDisplay(in: view.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?
+                    .write(to: folder.appendingPathComponent("popover-\(name).png"))
+            }
+        }
+    }
+
+    private static func write(_ view: some View, scale: CGFloat, to url: URL) {
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = scale
+        guard let tiff = renderer.nsImage?.tiffRepresentation else { return }
+        try? NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:])?.write(to: url)
+    }
+
+    private static func sample(signInNeeded: Set<UsageProvider>) -> UsageSnapshot {
+        let now = Date()
+        func usage(_ provider: UsageProvider, _ short: Double, _ long: Double, stale: Bool) -> ProviderUsage {
+            func window(_ label: String, _ percent: Double, _ hours: Double) -> UsageWindow {
+                UsageWindow(label: label, usedUnits: Int(percent), limitUnits: 100,
+                            resetDate: now.addingTimeInterval(hours * 3600), isEstimated: false,
+                            usedPercent: percent, unitName: "quota", isStale: stale)
+            }
+            return ProviderUsage(
+                provider: provider, shortWindow: window("5h", short, 2), longWindow: window("7d", long, 70),
+                detail: stale ? "Cached Claude OAuth usage snapshot; live API unavailable: Claude Code sign-in expired" : "Preview",
+                source: "Preview", lastUpdated: now.addingTimeInterval(stale ? -5400 : -30)
+            )
+        }
+        return UsageSnapshot(
+            providers: [usage(.codex, 35, 60, stale: false),
+                        usage(.claude, 72, 91, stale: signInNeeded.contains(.claude))],
+            generatedAt: now, signInNeeded: signInNeeded
+        )
     }
 }

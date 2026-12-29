@@ -3,6 +3,9 @@ import Foundation
 public struct ClaudeAPIUsageReader {
     public enum FailureReason: Equatable, Sendable {
         case missingCredentials
+        /// The keychain couldn't be read just now — says nothing about whether
+        /// the user is signed in.
+        case credentialsUnreadable
         case desktopTokenCacheOnly
         case credentialsExpired
         case rateLimited
@@ -12,11 +15,13 @@ public struct ClaudeAPIUsageReader {
         var message: String {
             switch self {
             case .missingCredentials:
-                return "Claude OAuth credentials unavailable"
+                return "Not signed in to Claude Code"
+            case .credentialsUnreadable:
+                return "Couldn't read Claude Code's sign-in from the keychain — will retry"
             case .desktopTokenCacheOnly:
                 return "Claude desktop token cache found, but Claude Code CLI OAuth credentials are unavailable"
             case .credentialsExpired:
-                return "Claude Code sign-in expired — run 'claude login' to refresh"
+                return "Claude Code sign-in expired"
             case .rateLimited:
                 return "Claude OAuth usage API rate limited"
             case let .requestFailed(message):
@@ -30,6 +35,10 @@ public struct ClaudeAPIUsageReader {
     public struct ReadResult: Sendable {
         public let usage: ProviderUsage?
         public let failureReason: FailureReason?
+        /// True only on proof that the user must sign in again: no login is
+        /// stored, or the server refused both the token and its renewal. Set
+        /// alongside `usage` when that is just the last known reading.
+        public var signInNeeded = false
 
         static func success(_ usage: ProviderUsage) -> ReadResult {
             ReadResult(usage: usage, failureReason: nil)
@@ -42,13 +51,14 @@ public struct ClaudeAPIUsageReader {
 
     private let session: URLSession
     private let timeout: TimeInterval
+    private let keychainLookup: @Sendable () -> CredentialLookup<Data>
 
     private static let usageURL = URL(string: "https://api.anthropic.com/api/oauth/usage")!
     private static let refreshURL = URL(string: "https://platform.claude.com/v1/oauth/token")!
     private static let clientID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
-    private static let scopes = "user:profile user:inference user:sessions:claude_code"
+    /// Used only when the stored login doesn't list its own scopes.
+    private static let fallbackScopes = "user:profile user:inference user:sessions:claude_code"
     private static let keychainService = "Claude Code-credentials"
-    private static let refreshBuffer: TimeInterval = 5 * 60
     /// Minimum spacing between live usage-endpoint calls. Within this window a
     /// recent cached response is served as current, so rapid popover opens (and
     /// other frequent snapshot calls) can't burst-hit the API and earn a 429.
@@ -58,8 +68,18 @@ public struct ClaudeAPIUsageReader {
         session: URLSession = .shared,
         timeout: TimeInterval = 8
     ) {
+        self.init(session: session, timeout: timeout, keychainLookup: { Self.readClaudeKeychain() })
+    }
+
+    /// Lets tests stand in for the real keychain.
+    init(
+        session: URLSession,
+        timeout: TimeInterval = 8,
+        keychainLookup: @escaping @Sendable () -> CredentialLookup<Data>
+    ) {
         self.session = session
         self.timeout = timeout
+        self.keychainLookup = keychainLookup
     }
 
     /// - Parameter force: set for a user-initiated refresh, which skips the
@@ -79,23 +99,32 @@ public struct ClaudeAPIUsageReader {
             return fresh
         }
 
-        guard var credentials = loadCredentials(home: home, now: now) else {
-            let reason: FailureReason = hasClaudeDesktopTokenCache(home: home)
-                ? .desktopTokenCacheOnly
-                : .missingCredentials
-            return cachedUsage(home: home, now: now, fallbackReason: reason)
-                ?? .failure(reason)
+        var credentials: ClaudeCredentials
+        switch lookUpCredentials(home: home, now: now) {
+        case let .found(stored):
+            credentials = stored
+        case .unreadable:
+            return cachedUsage(home: home, now: now, fallbackReason: .credentialsUnreadable)
+                ?? .failure(.credentialsUnreadable)
+        case .notFound:
+            return signInNeeded(
+                hasClaudeDesktopTokenCache(home: home) ? .desktopTokenCacheOnly : .missingCredentials,
+                home: home, now: now
+            )
         }
 
         // A user-initiated refresh probes once even during a backoff: the backoff
         // is our own caution, and a single manual call can't meaningfully extend
         // a ban. Timed refreshes keep respecting it.
         if !force, let rateLimit = activeRateLimit(home: home, now: now) {
-            return cachedUsage(home: home, now: now, fallbackReason: .rateLimited)
+            var result = cachedUsage(home: home, now: now, fallbackReason: .rateLimited)
                 ?? .failure(.requestFailed("Claude OAuth usage API rate limited until \(rateLimit)"))
+            // Don't let a backoff hide a login already known to be over.
+            result.signInNeeded = credentials.isExpired(now: now) && credentials.cannotRefresh(now: now)
+            return result
         }
 
-        if credentials.needsRefresh(now: now, refreshBuffer: Self.refreshBuffer) {
+        if credentials.isExpired(now: now) {
             let outcome = refreshCredentials(credentials, home: home, now: now)
             if case let .refreshed(creds) = outcome {
                 credentials = creds
@@ -124,11 +153,11 @@ public struct ClaudeAPIUsageReader {
                         ?? .failure(.rateLimited)
                 case let .failure(message):
                     // The token itself was refused and refresh can't fix it:
-                    // this is the one case where re-running `claude login` is
+                    // this is the one case where signing in again is
                     // the actual remedy.
                     let refreshRejected: Bool = { if case .expired = outcome { return true }; return false }()
                     if refreshRejected, message.contains("401") || message.contains("403") {
-                        return .failure(.credentialsExpired)
+                        return signInNeeded(.credentialsExpired, home: home, now: now)
                     }
                     let detail = hasClaudeDesktopTokenCache(home: home)
                         ? "legacy OAuth token is expired and Claude's modern desktop token cache is unsupported; access token fetch failed: \(message)"
@@ -158,7 +187,7 @@ public struct ClaudeAPIUsageReader {
                 case let .refreshed(creds):
                     return fetchUsageAfterRefresh(creds, home: home, now: now)
                 case .expired:
-                    return .failure(.credentialsExpired)
+                    return signInNeeded(.credentialsExpired, home: home, now: now)
                 case .failed:
                     break
                 }
@@ -209,13 +238,56 @@ public struct ClaudeAPIUsageReader {
     /// Whether Claude Code credentials are present anywhere we look — used to
     /// auto-enable the provider on first run.
     public func hasCredentials(home: URL, now: Date = Date()) -> Bool {
-        loadCredentials(home: home, now: now) != nil
+        if case .found = lookUpCredentials(home: home, now: now) { return true }
+        return false
     }
 
-    private func loadCredentials(home: URL, now: Date) -> ClaudeCredentials? {
-        loadCredentialsFromUsageMeterKeychain(now: now)
-            ?? loadCredentialsFromFile(home: home)
-            ?? loadCredentialsFromKeychain()
+    /// What this machine's stored login says without contacting any server.
+    /// Used when another device's reading is being shown, which would otherwise
+    /// hide that this machine is signed out.
+    enum LocalSignIn: Equatable { case ok, needed, needsCheck }
+
+    func localSignIn(home: URL, now: Date) -> LocalSignIn {
+        switch lookUpCredentials(home: home, now: now) {
+        case .notFound: return .needed
+        case .unreadable: return .ok
+        case let .found(credentials):
+            guard credentials.isExpired(now: now) else { return .ok }
+            // Expired is normal after a quiet night; only an attempt to renew
+            // it tells whether the login is really gone.
+            return credentials.cannotRefresh(now: now) ? .needed : .needsCheck
+        }
+    }
+
+    private func signInNeeded(_ reason: FailureReason, home: URL, now: Date) -> ReadResult {
+        var result = cachedUsage(home: home, now: now, fallbackReason: reason) ?? .failure(reason)
+        result.signInNeeded = true
+        return result
+    }
+
+    private func lookUpCredentials(home: URL, now: Date) -> CredentialLookup<ClaudeCredentials> {
+        if let captured = loadCredentialsFromUsageMeterKeychain(now: now) { return .found(captured) }
+        // Claude Code on macOS keeps its login in the keychain, but older
+        // versions and some setups leave a file behind. Trust the file while it
+        // is current; otherwise prefer whichever login lasts longer, so an old
+        // file can't pass for "signed out".
+        let file = loadCredentialsFromFile(home: home)
+        if let file, !file.isExpired(now: now) { return .found(file) }
+
+        switch keychainLookup() {
+        case let .found(data):
+            guard let stored = Self.credentials(from: data, source: .keychain) else {
+                return file.map { .found($0) } ?? .notFound
+            }
+            if let file, let fileExpiry = file.expiresAt, let expiry = stored.expiresAt, fileExpiry > expiry {
+                return .found(file)
+            }
+            return .found(stored)
+        case .notFound:
+            return file.map { .found($0) } ?? .notFound
+        case .unreadable:
+            return .unreadable
+        }
     }
 
     private func loadCredentialsFromUsageMeterKeychain(now: Date) -> ClaudeCredentials? {
@@ -254,8 +326,8 @@ public struct ClaudeAPIUsageReader {
         keychainRetryAfter = Date().addingTimeInterval(keychainBackoff)
     }
 
-    private func loadCredentialsFromKeychain() -> ClaudeCredentials? {
-        if Self.keychainCoolingDown() { return nil }
+    private static func readClaudeKeychain() -> CredentialLookup<Data> {
+        if keychainCoolingDown() { return .unreadable }
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
@@ -288,7 +360,7 @@ public struct ClaudeAPIUsageReader {
             try process.run()
         } catch {
             closePipes()
-            return nil
+            return .unreadable
         }
 
         if finished.wait(timeout: .now() + 2) != .success {
@@ -296,18 +368,20 @@ public struct ClaudeAPIUsageReader {
             // it's reaped promptly, release our fds, and back off future calls.
             kill(process.processIdentifier, SIGKILL)
             closePipes()
-            Self.noteKeychainWedge()
-            return nil
+            noteKeychainWedge()
+            return .unreadable
         }
 
         guard process.terminationStatus == 0 else {
             closePipes()
-            return nil
+            // 44 is errSecItemNotFound. Anything else (locked keychain, denied
+            // access…) is a read problem, not proof of being signed out.
+            return process.terminationStatus == 44 ? .notFound : .unreadable
         }
 
         let data = output.fileHandleForReading.readDataToEndOfFile()
         closePipes()
-        return Self.credentials(from: data, source: .keychain)
+        return .found(data)
     }
 
     private func fetchUsage(credentials: ClaudeCredentials) -> FetchResult {
@@ -344,12 +418,19 @@ public struct ClaudeAPIUsageReader {
         case failed
     }
 
-    private func refreshCredentials(_ credentials: ClaudeCredentials, home: URL, now: Date) -> RefreshOutcome {
-        guard let refreshToken = credentials.refreshToken, !refreshToken.isEmpty else {
-            // No refresh token to work with: the sign-in can only be renewed
-            // by re-authenticating Claude Code.
-            return .expired
+    /// Renews an expired login, the way Claude Code does it: under its lock,
+    /// re-reading the stored login first in case it was just renewed. Doing
+    /// this without the lock could race Claude Code and sign the user out.
+    private func refreshCredentials(_ stale: ClaudeCredentials, home: URL, now: Date) -> RefreshOutcome {
+        if stale.cannotRefresh(now: now) { return .expired }
+        guard let lock = ClaudeRefreshLock.acquire(home: home) else {
+            return .failed // someone else is renewing it; pick up theirs next time
         }
+        defer { lock.release() }
+
+        guard case let .found(credentials) = lookUpCredentials(home: home, now: now) else { return .failed }
+        if credentials.accessToken != stale.accessToken { return .refreshed(credentials) }
+        guard let refreshToken = credentials.refreshToken, !refreshToken.isEmpty else { return .expired }
 
         var request = URLRequest(url: Self.refreshURL, timeoutInterval: timeout)
         request.httpMethod = "POST"
@@ -358,19 +439,24 @@ public struct ClaudeAPIUsageReader {
             "grant_type": "refresh_token",
             "refresh_token": refreshToken,
             "client_id": Self.clientID,
-            "scope": Self.scopes
+            // Ask for everything the login already has. Asking for less would
+            // hand Claude Code back a token that can't do all it expects.
+            "scope": credentials.scopes.isEmpty ? Self.fallbackScopes : credentials.scopes.joined(separator: " ")
         ])
 
         switch fetch(request: request) {
         case let .rateLimited(retryAfter):
             recordRateLimit(home: home, now: now, retryAfter: retryAfter)
             return .failed
-        case let .failure(message):
-            // A 4xx from the token endpoint means the refresh token is rejected
-            // (e.g. "invalid_grant: Refresh token expired"); re-login required.
-            if message == "HTTP 400" || message == "HTTP 401" || message == "HTTP 403" {
-                return .expired
+        case .failure(Self.invalidGrant):
+            // A sign-in finishing right now replaces the login without this lock.
+            if case let .found(latest) = lookUpCredentials(home: home, now: now),
+               latest.accessToken != credentials.accessToken {
+                return .refreshed(latest)
             }
+            DeadRefreshTokens.insert(refreshToken)
+            return .expired
+        case .failure:
             return .failed
         case let .success(data):
             guard let refresh = try? JSONDecoder().decode(TokenRefreshResponse.self, from: data),
@@ -386,6 +472,9 @@ public struct ClaudeAPIUsageReader {
             if let expiresIn = refresh.expiresIn {
                 updated.expiresAt = now.addingTimeInterval(TimeInterval(expiresIn))
             }
+            if let expiresIn = refresh.refreshTokenExpiresIn {
+                updated.refreshTokenExpiresAt = now.addingTimeInterval(TimeInterval(expiresIn))
+            }
             saveCredentials(updated, home: home)
             return .refreshed(updated)
         }
@@ -399,7 +488,10 @@ public struct ClaudeAPIUsageReader {
             oauth["refreshToken"] = refreshToken
         }
         if let expiresAt = credentials.expiresAt {
-            oauth["expiresAt"] = expiresAt.timeIntervalSince1970 * 1000
+            oauth["expiresAt"] = Int(expiresAt.timeIntervalSince1970 * 1000)
+        }
+        if let expiresAt = credentials.refreshTokenExpiresAt {
+            oauth["refreshTokenExpiresAt"] = Int(expiresAt.timeIntervalSince1970 * 1000)
         }
         if let subscriptionType = credentials.subscriptionType {
             oauth["subscriptionType"] = subscriptionType
@@ -436,10 +528,25 @@ public struct ClaudeAPIUsageReader {
             "-w", password,
             "-U"
         ]
-        process.standardOutput = Pipe()
-        process.standardError = Pipe()
-        try? process.run()
-        process.waitUntilExit()
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        let finished = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in finished.signal() }
+        guard (try? process.run()) != nil else { return }
+        // Bounded: this runs while holding Claude Code's refresh lock.
+        if finished.wait(timeout: .now() + 10) != .success {
+            kill(process.processIdentifier, SIGKILL)
+        }
+    }
+
+    /// The one token-endpoint answer that means "this login is over". Other
+    /// errors (a bad gateway, a proxy's 403) must not be read as signed out.
+    private static let invalidGrant = "invalid_grant"
+
+    private static func isInvalidGrant(_ data: Data?) -> Bool {
+        guard let data, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return json["error"] as? String == invalidGrant
+            || (json["error"] as? [String: Any])?["type"] as? String == invalidGrant
     }
 
     private func fetch(request: URLRequest) -> FetchResult {
@@ -462,7 +569,9 @@ public struct ClaudeAPIUsageReader {
                 return
             }
             guard (200..<300).contains(httpResponse.statusCode), let data, !data.isEmpty else {
-                result = .failure("HTTP \(httpResponse.statusCode)")
+                result = .failure(
+                    Self.isInvalidGrant(data) ? Self.invalidGrant : "HTTP \(httpResponse.statusCode)"
+                )
                 return
             }
             result = .success(data)
@@ -606,6 +715,8 @@ public struct ClaudeAPIUsageReader {
             accessToken: trimmed,
             refreshToken: oauth["refreshToken"] as? String,
             expiresAt: expiresAt(oauth["expiresAt"]),
+            refreshTokenExpiresAt: expiresAt(oauth["refreshTokenExpiresAt"]),
+            scopes: oauth["scopes"] as? [String] ?? [],
             subscriptionType: oauth["subscriptionType"] as? String,
             source: source,
             fullData: json
@@ -652,15 +763,23 @@ private struct ClaudeCredentials {
     var accessToken: String
     var refreshToken: String?
     var expiresAt: Date?
+    var refreshTokenExpiresAt: Date?
+    var scopes: [String]
     var subscriptionType: String?
     var source: CredentialSource
     var fullData: [String: Any]
 
-    func needsRefresh(now: Date, refreshBuffer: TimeInterval) -> Bool {
-        guard let expiresAt else {
-            return false
-        }
-        return now.addingTimeInterval(refreshBuffer) >= expiresAt
+    /// Judged at the actual expiry, not a few minutes before: Claude Code
+    /// renews early, so a running session gets to do it first.
+    func isExpired(now: Date) -> Bool {
+        expiresAt.map { $0 <= now } ?? false
+    }
+
+    /// True when trying to renew is known to be pointless.
+    func cannotRefresh(now: Date) -> Bool {
+        guard let refreshToken, !refreshToken.isEmpty else { return true }
+        if let refreshTokenExpiresAt, refreshTokenExpiresAt <= now { return true }
+        return DeadRefreshTokens.contains(refreshToken)
     }
 }
 
@@ -682,11 +801,13 @@ private struct TokenRefreshResponse: Decodable {
     let accessToken: String?
     let refreshToken: String?
     let expiresIn: Int?
+    let refreshTokenExpiresIn: Int?
 
     enum CodingKeys: String, CodingKey {
         case accessToken = "access_token"
         case refreshToken = "refresh_token"
         case expiresIn = "expires_in"
+        case refreshTokenExpiresIn = "refresh_token_expires_in"
     }
 }
 

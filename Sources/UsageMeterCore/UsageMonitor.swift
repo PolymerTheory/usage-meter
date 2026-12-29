@@ -116,10 +116,12 @@ public final class UsageMonitor: @unchecked Sendable {
             isActive: claudeActive
         )
 
+        let signInNeeded: Set<UsageProvider> = claudeResult.signInNeeded ? [.claude] : []
+        var providers = [codexUsage, claudeUsage]
         if let sync = config.sync, sync.isActive {
-            return applySync(codex: codexUsage, claude: claudeUsage, sync: sync, now: now)
+            providers = applySync(codex: codexUsage, claude: claudeUsage, sync: sync, now: now).providers
         }
-        return UsageSnapshot(providers: [codexUsage, claudeUsage], generatedAt: now)
+        return UsageSnapshot(providers: providers, generatedAt: now, signInNeeded: signInNeeded)
     }
 
     /// Merge locally-fetched usage with the shared blob: fill any gap where this
@@ -244,6 +246,11 @@ public final class UsageMonitor: @unchecked Sendable {
               let claude = shared.providers["claude"] else {
             return nil
         }
+        // Another device's numbers would hide that this one is signed out. If
+        // the login here has lapsed and might be renewable, do a real poll to
+        // find out; otherwise the stored login already answers it.
+        let localSignIn = claudeAPIReader.localSignIn(home: home, now: now)
+        guard localSignIn != .needsCheck else { return nil }
         let codexUsage = withActive(
             codex.toProviderUsage(provider: .codex, now: now, staleAfter: Self.syncDisplayStaleAfter),
             active: codexActive
@@ -252,7 +259,11 @@ public final class UsageMonitor: @unchecked Sendable {
             claude.toProviderUsage(provider: .claude, now: now, staleAfter: Self.syncDisplayStaleAfter),
             active: claudeActive
         )
-        return UsageSnapshot(providers: [codexUsage, claudeUsage], generatedAt: now)
+        return UsageSnapshot(
+            providers: [codexUsage, claudeUsage],
+            generatedAt: now,
+            signInNeeded: localSignIn == .needed ? [.claude] : []
+        )
     }
 
     private func withActive(_ usage: ProviderUsage, active: Bool) -> ProviderUsage {
