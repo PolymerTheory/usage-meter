@@ -3,6 +3,15 @@
     <channel>
         <title>UsageMeter</title>
         <item>
+            <title>0.2.30</title>
+            <pubDate>Tue, 29 Dec 2026 18:07:07 +0100</pubDate>
+            <link>https://github.com/PolymerTheory/usage-meter</link>
+            <sparkle:version>230</sparkle:version>
+            <sparkle:shortVersionString>0.2.30</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <enclosure url="https://github.com/PolymerTheory/usage-meter/releases/download/v0.2.30/UsageMeter.zip" length="1966825" type="application/octet-stream" sparkle:edSignature="iYTsBnU0ftUxGL53IBTIqJ/jdPTuVGVae6GDP9iWYh4ch4Ey6v8/azwTBb/hN0ZJKaSCcpTqUfKJ1he2Dw20AQ=="/>
+        </item>
+        <item>
             <title>0.2.29</title>
             <pubDate>Thu, 12 Nov 2026 15:16:09 +0100</pubDate>
             <link>https://github.com/PolymerTheory/usage-meter</link>
@@ -37,15 +46,6 @@
             <sparkle:shortVersionString>0.2.26</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
             <enclosure url="https://github.com/PolymerTheory/usage-meter/releases/download/v0.2.26/UsageMeter.zip" length="1945611" type="application/octet-stream" sparkle:edSignature="UoEogEg/Sg7uS/G+kfE26IjM8Vi1fnhm0qGI8J6udYtiB1RnwXlu+BQYWJJ4X0bWsHUG2ACh9VDwynfw6BMCBQ=="/>
-        </item>
-        <item>
-            <title>0.2.25</title>
-            <pubDate>Wed, 07 Oct 2026 11:10:37 +0200</pubDate>
-            <link>https://github.com/PolymerTheory/usage-meter</link>
-            <sparkle:version>225</sparkle:version>
-            <sparkle:shortVersionString>0.2.25</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/PolymerTheory/usage-meter/releases/download/v0.2.25/UsageMeter.zip" length="1945508" type="application/octet-stream" sparkle:edSignature="s38bhjhCpOJUKIoA82grZOiulHGn2/KM4BcvIwfQccz7I2Mm5kZsk9fW8Tkp1zQqQQ0Uy4OvaWSpLAki2DWeCg=="/>
         </item>
     </channel>
 </rss>
